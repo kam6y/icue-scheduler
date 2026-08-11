@@ -1,33 +1,36 @@
 # iCUE Night Light
 
-iCUE には時刻でプロファイル／キャンバスを切り替える機能がない。就寝時間帯だけ RGB を
-消灯して、起床時刻に元のライティングへ戻すための Windows 用スクリプト。
+iCUE cannot switch profiles or murals by time of day. This is a Windows
+scheduler for it: RGB goes dark during your sleeping hours and comes back
+when you get up.
 
-iCUE SDK の排他ライティング制御を使うので、**iCUE 側の設定・プロファイル・キャンバスには
-一切書き込まない。** 制御を握っている間だけ上書きし、プロセスが終了すると iCUE が元の
-キャンバスをそのまま再開する。
+It works through the iCUE SDK's exclusive lighting control, so **it never
+writes to iCUE's own settings, profiles or murals.** It overrides the lighting
+only while it holds control; when the process exits, iCUE resumes exactly the
+mural you had.
 
-## なぜ必要か
+## Why this exists
 
-iCUE 5 でこれをやる標準的な手段が存在しない。
+iCUE 5 offers no standard way to do this.
 
-| 手段 | 可否 |
+| Approach | Works? |
 |---|---|
-| iCUE 内蔵のスケジューラ | ない |
-| プロファイルのアプリ連携 | **フォーカス中**のウィンドウが条件なので時刻制御には使えない |
-| コマンドラインでのプロファイル切替 | 公式手段がない |
-| iCUE SDK で外部から消灯 | できる ← これを使う |
+| Built-in scheduler | Does not exist |
+| Linking a profile to a program | Triggers on the **focused** window, so it cannot drive a clock |
+| Switching profiles from the command line | No official mechanism |
+| Turning lights off through the iCUE SDK | Yes - this is what the script does |
 
-## 動作環境
+## Requirements
 
 - Windows
-- iCUE 5（5.47.101 で確認）
-- Python 3.8 以上（3.13 で確認）
+- iCUE 5 (tested on 5.47.101)
+- Python 3.8+ (tested on 3.13)
 - [cuesdk](https://pypi.org/project/cuesdk/) 4.0.84
 
-iCUE 5 は既定で SDK 接続を受け付けるので、iCUE 側の追加設定は不要だった。
+iCUE 5 accepts SDK connections out of the box, so nothing has to be enabled
+on the iCUE side.
 
-## セットアップ
+## Setup
 
 ```powershell
 git clone https://github.com/kam6y/icue-scheduler.git
@@ -36,91 +39,97 @@ cd icue-scheduler
 .\setup-schedule.ps1 -Start 23:00 -End 07:00
 ```
 
-`install.ps1` が `venv/` を作って `cuesdk` を入れる。Python が自動検出できない場合は
-`-Python "C:\path\to\python.exe"` で指定する。
+`install.ps1` creates `venv/` and installs `cuesdk`. If Python is not detected
+automatically, pass `-Python "C:\path\to\python.exe"`.
 
-## 登録されるタスク
+## What gets registered
 
-| タスク名 | トリガー | 動作 |
+| Task | Trigger | Behaviour |
 |---|---|---|
-| `iCUE Night Light` | 毎日 `-Start` の時刻 | 消灯し、`-End` の時刻に自分で終了して復帰 |
-| `iCUE Night Light (Logon)` | ログオン 2 分後 | 消灯時間帯の中なら消灯し直す（夜間再起動対策） |
+| `iCUE Night Light` | daily at `-Start` | Goes dark, then exits by itself at `-End` |
+| `iCUE Night Light (Logon)` | 2 minutes after logon | Goes dark again if inside the window (reboot recovery) |
 
-時間帯外に起動された場合は何もせず即終了する。
+Started outside the window, the script does nothing and exits.
 
-## 操作
+## Usage
 
-すべてリポジトリ直下で実行する。
+Run everything from the repository root.
 
-時刻を変更する（同名タスクを上書き登録）:
+Change the times (tasks of the same name are overwritten):
 
 ```powershell
 .\setup-schedule.ps1 -Start 01:30 -End 09:00
 ```
 
-今すぐ消灯する / 今すぐ点灯に戻す:
+Lights off now / lights back on now:
 
 ```powershell
 Start-ScheduledTask -TaskName "iCUE Night Light"
 Stop-ScheduledTask  -TaskName "iCUE Night Light"
 ```
 
-まるごと解除する:
+Remove both tasks:
 
 ```powershell
 .\setup-schedule.ps1 -Unregister
 ```
 
-動作確認（時間帯を無視して 10 秒だけ消灯）:
+Try it out, ignoring the window (goes dark for 10 seconds):
 
 ```powershell
 .\venv\Scripts\python.exe .\night.py --duration 10
 ```
 
-ログは `night.log` に出る（起動ごとに上書き）。
+Logs land in `night.log`, truncated on every start.
 
-## PC 再起動時の挙動
+## Behaviour across reboots
 
-タスク定義は OS 側に永続化されるので、**再起動しても再登録は不要**。
+Task definitions are persisted by Windows, so **nothing has to be registered
+again after a reboot.**
 
-| 再起動したタイミング | 結果 |
+| Rebooted | Result |
 |---|---|
-| 消灯時間帯の中（深夜など） | ログオンの 2 分後に消灯し直す |
-| 消灯時間帯の外（日中など） | ログオン後に起動はするが、時間帯外なので何もせず終了 |
-| 消灯開始時刻に PC が落ちていた | 次に起動できた時点で消灯が始まる（`StartWhenAvailable`） |
+| Inside the dark window (middle of the night) | Goes dark again 2 minutes after logon |
+| Outside the window (during the day) | Starts, sees it is outside the window, exits |
+| Machine was off at the start time | Goes dark as soon as the machine is available again (`StartWhenAvailable`) |
 
-ログオン後 2 分待つのは iCUE 本体の起動を待つため。ロック画面で放置されている間は
-実行されないが、その状態では iCUE もユーザーセッションにいないので制御対象がない。
+The two minute delay after logon is there to let iCUE come up first. Nothing
+runs while the machine sits at the lock screen, but iCUE is not in a user
+session then either, so there is nothing to control.
 
-ログオン時タスクと毎日タスクは別タスクなので、消灯開始時刻の直前にログオンすると
-両方が起動しうる。名前付きミューテックス (`Local\iCUE-Night-Light`) で二重起動を
-防いでいて、後から来た方は何もせず終了する。
+The daily task and the logon task are separate tasks, so logging on shortly
+before the start time can fire both. A named mutex (`Local\iCUE-Night-Light`)
+keeps the second one from doing anything.
 
-## 実装メモ
+## Notes on the iCUE SDK
 
-iCUE SDK を触っていて詰まった点。
+Things that cost time while building this.
 
-- **セッションはプロセス内で 1 つだけ。** 切断後に `CueSdk()` を作り直して `connect()`
-  しても `CE_InvalidOperation` で失敗する。SDK 自体が 1 秒ごとに自動で再接続を試みるので、
-  こちらは接続状態を見張り、復帰したら制御を取り直すだけでよい。
-- **`CueSdk.disconnect()` は DLL 内でクラッシュする**（`0xC000001D` = 不正命令）ので
-  呼んでいない。デバイスごとに `release_control()` してからプロセスを終了すれば、
-  iCUE 側は正常に元のライティングへ復帰する。
-- `release_control(None)` は「全デバイス」の意味にならない。`c_char_Array_128` を要求
-  されるので、制御を取ったデバイス ID を覚えておいて個別に解放する。
-- 切断中は `Connecting`/`Timeout` が毎秒飛んでくる。状態が変化したときだけログに残さないと
-  一晩でログが数万行になる。
-- 5 秒ごとに全デバイスを再列挙して塗り直している。これで夜間に接続された／復帰した
-  デバイスも消灯対象になる。
+- **One session per process.** After a disconnect, constructing a new
+  `CueSdk()` and calling `connect()` again fails with `CE_InvalidOperation`.
+  The SDK retries once a second on its own, so the right move is to watch the
+  connection state and re-request control once it is back.
+- **`CueSdk.disconnect()` crashes inside the DLL** (`0xC000001D`, illegal
+  instruction), so it is never called. Call `release_control()` per device and
+  let the process exit - iCUE picks its lighting back up cleanly.
+- `release_control(None)` does not mean "all devices". It wants a
+  `c_char_Array_128`, so remember the device ids you took control of and
+  release them one by one.
+- While disconnected, `Connecting`/`Timeout` events arrive every second. Log
+  only actual transitions, otherwise a single night produces tens of thousands
+  of lines.
+- Devices are re-enumerated and repainted every 5 seconds, which also covers
+  devices that appear or come back during the night.
 
-## 検証結果
+## Verified
 
-以下は実機で確認済み。
+Confirmed on real hardware:
 
-- 消灯 → 復帰時刻 → 制御解放 → 終了コード 0 の通し動作
-- iCUE を強制終了 → 再起動したときの復帰。iCUE 起動から約 7 秒で全デバイスの制御を
-  取り直して消灯が再開する
-- 多重起動ガード。稼働中に別タスクから起動しても、後発は何もせず終了する
+- Full cycle: go dark, reach the end of the window, release control, exit 0
+- Recovery from killing and restarting iCUE - control of every device is
+  re-acquired and the blackout resumes about 7 seconds after iCUE is back
+- The single-instance guard: starting the other task while one instance runs
+  leaves the running one untouched
 
-検証に使ったデバイスは `iCUE LINK System Hub`（130 LED）、`VENGEANCE RGB DDR5`（20 LED）、
-マザーボード（4 LED）の 3 つ。
+Test devices were an `iCUE LINK System Hub` (130 LEDs), `VENGEANCE RGB DDR5`
+(20 LEDs) and a motherboard (4 LEDs).

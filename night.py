@@ -1,8 +1,10 @@
-"""就寝時間帯に iCUE のライティングを消灯し、起床時刻に元のキャンバスへ戻す常駐スクリプト。
+"""Keep iCUE lighting dark during a nightly window, then hand it back.
 
-iCUE SDK の排他ライティング制御を取得して全 LED を黒で塗り続ける。
-プロセスが終了すると iCUE が制御を取り戻し、キャンバス設定がそのまま復帰する。
-iCUE 側の設定・プロファイル・キャンバスには一切書き込まない。
+Takes exclusive lighting control through the iCUE SDK and paints every LED
+black for the duration of the window. When the process exits, iCUE reclaims
+control and resumes whatever lighting was configured before.
+
+Nothing is ever written to iCUE's own settings, profiles or murals.
 """
 
 import argparse
@@ -22,8 +24,8 @@ CONNECT_TIMEOUT_SEC = 60
 REAPPLY_INTERVAL_SEC = 5.0
 LAYER_PRIORITY = 250
 
-# ログオン時タスクと毎日タスクが重なっても二重に走らせないための名前付きミューテックス。
-# ログオンセッション単位でよいので Local\ を使う。
+# Named mutex so the daily task and the logon task cannot both run an instance.
+# Per logon session is enough, hence the Local\ prefix.
 MUTEX_NAME = "Local\\iCUE-Night-Light"
 ERROR_ALREADY_EXISTS = 183
 
@@ -40,7 +42,7 @@ def setup_logging(mode="w"):
     fh = logging.FileHandler(LOG_PATH, mode=mode, encoding="utf-8")
     fh.setFormatter(fmt)
     log.addHandler(fh)
-    # pythonw.exe 経由だと sys.stderr が None になるためガードする
+    # sys.stderr is None when launched through pythonw.exe
     if sys.stderr is not None:
         sh = logging.StreamHandler(sys.stderr)
         sh.setFormatter(fmt)
@@ -48,7 +50,10 @@ def setup_logging(mode="w"):
 
 
 def acquire_single_instance_lock():
-    """多重起動でなければ True。ハンドルはプロセス終了まで保持する。"""
+    """Return True if no other instance holds the lock.
+
+    The handle is deliberately kept alive for the lifetime of the process.
+    """
     global _mutex
     kernel32 = ctypes.windll.kernel32
     handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
@@ -65,11 +70,11 @@ def parse_hhmm(value):
         hh, mm = value.split(":")
         return dt.time(int(hh), int(mm))
     except (ValueError, TypeError):
-        raise argparse.ArgumentTypeError(f"HH:MM 形式で指定してください: {value!r}")
+        raise argparse.ArgumentTypeError(f"expected HH:MM, got {value!r}")
 
 
 def in_window(now, start, end):
-    """now が消灯時間帯の中かどうか。日付をまたぐ指定 (23:00-07:00) に対応する。"""
+    """Whether now falls inside the dark window, wrapping past midnight."""
     if start == end:
         return True
     if start < end:
@@ -78,7 +83,7 @@ def in_window(now, start, end):
 
 
 def next_occurrence(now, target):
-    """now 以降で最初に target 時刻になる datetime を返す。"""
+    """The first datetime at or after now whose time of day is target."""
     today = now.replace(hour=target.hour, minute=target.minute,
                         second=0, microsecond=0)
     return today if today > now else today + dt.timedelta(days=1)
@@ -91,13 +96,15 @@ LOST_STATES = (CorsairSessionState.CSS_ConnectionLost,
 
 
 class Session:
-    """iCUE との接続を保持し、接続状態を追跡する。
+    """Holds the SDK session and tracks whether it is currently connected.
 
-    iCUE が再起動されるとセッションは切れるが、SDK が 1 秒ごとに自動で
-    再接続を試み、iCUE が戻れば同じセッションが復活する。プロセス内で
-    セッションを張り直すことはできない (2 回目の connect() は
-    CE_InvalidOperation) ので、ここでは状態を見張るだけにする。
-    切断中は Connecting/Timeout が毎秒飛んでくるのでログには残さない。
+    Restarting iCUE drops the session, but the SDK retries once a second on
+    its own and the same session comes back once iCUE is up again. A process
+    cannot open a second session (a second connect() returns
+    CE_InvalidOperation), so all this class does is watch the state.
+
+    While disconnected the SDK emits Connecting/Timeout every second, so only
+    actual transitions are logged.
     """
 
     def __init__(self):
@@ -110,12 +117,12 @@ class Session:
         state = evt.state
         if state == CorsairSessionState.CSS_Connected:
             if not self.connected.is_set():
-                log.info("iCUE に接続しました")
+                log.info("connected to iCUE")
             self.connected.set()
         elif state in LOST_STATES:
             if self.connected.is_set():
-                log.warning("iCUE との接続が切れました (%s) — 自動再接続を待ちます",
-                            state)
+                log.warning("lost connection to iCUE (%s) - waiting for the "
+                            "SDK to reconnect", state)
             self.connected.clear()
 
         if state == CorsairSessionState.CSS_Connected or state in LOST_STATES:
@@ -123,25 +130,26 @@ class Session:
             self._settled.set()
 
     def open(self):
-        """初回接続。成功したら True。"""
+        """Open the initial connection. True on success."""
         err = self.sdk.connect(self._on_state_changed)
         if err != CorsairError.CE_Success:
-            log.error("connect() に失敗: %s", err)
+            log.error("connect() failed: %s", err)
             return False
 
         if not self._settled.wait(CONNECT_TIMEOUT_SEC):
-            log.error("%d 秒以内に iCUE へ接続できませんでした", CONNECT_TIMEOUT_SEC)
+            log.error("no connection to iCUE within %d seconds",
+                      CONNECT_TIMEOUT_SEC)
             return False
 
         if self._final_state != CorsairSessionState.CSS_Connected:
-            log.error("iCUE へ接続できませんでした: %s", self._final_state)
+            log.error("could not connect to iCUE: %s", self._final_state)
             return False
 
         return True
 
 
 def blackout(sdk, controlled):
-    """接続中の全デバイスの排他制御を取り、全 LED を黒で塗る。"""
+    """Take control of every connected device and paint all its LEDs black."""
     devices, err = sdk.get_devices(
         CorsairDeviceFilter(device_type_mask=CorsairDeviceType.CDT_All))
     if err != CorsairError.CE_Success or not devices:
@@ -157,10 +165,10 @@ def blackout(sdk, controlled):
             err = sdk.request_control(
                 did, CorsairAccessLevel.CAL_ExclusiveLightingControl)
             if err != CorsairError.CE_Success:
-                log.warning("排他制御を取得できませんでした (%s): %s — 共有モードで続行",
-                            did, err)
+                log.warning("no exclusive control of %s: %s - continuing in "
+                            "shared mode", did, err)
             info, _ = sdk.get_device_info(did)
-            log.info("制御開始: %s", getattr(info, "model", did))
+            log.info("controlling: %s", getattr(info, "model", did))
             controlled.add(did)
 
         positions, err = sdk.get_led_positions(did)
@@ -174,32 +182,33 @@ def blackout(sdk, controlled):
         if err != CorsairError.CE_Success:
             log.warning("set_led_colors (%s): %s", did, err)
 
-    # 取り外されたデバイスは追跡対象から外し、再接続時に制御を取り直す
+    # Forget devices that went away so control is re-requested if they return
     controlled.intersection_update(seen)
 
 
 def on_signal(signum, _frame):
-    log.info("シグナル %s を受信 — 終了します", signum)
+    log.info("got signal %s - shutting down", signum)
     stop.set()
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="指定時間帯だけ iCUE のライティングを消灯する")
+        description="Keep iCUE lighting off during a nightly window")
     parser.add_argument("--start", type=parse_hhmm, default=dt.time(23, 0),
-                        help="消灯開始時刻 HH:MM (既定 23:00)")
+                        help="when lights go off, HH:MM (default 23:00)")
     parser.add_argument("--end", type=parse_hhmm, default=dt.time(7, 0),
-                        help="点灯復帰時刻 HH:MM (既定 07:00)")
+                        help="when lights come back, HH:MM (default 07:00)")
     parser.add_argument("--force", action="store_true",
-                        help="現在時刻が時間帯外でも消灯する (動作確認用)")
+                        help="go dark even outside the window (for testing)")
     parser.add_argument("--duration", type=int, default=0,
-                        help="指定秒数だけ消灯して終了する (動作確認用)")
+                        help="go dark for N seconds, then exit (for testing)")
     args = parser.parse_args()
 
-    # ログを開く前に判定する。開くと既存インスタンスのログを切り詰めてしまう。
+    # Check before opening the log: opening it would truncate the log of the
+    # instance that is already running.
     if not acquire_single_instance_lock():
         setup_logging(mode="a")
-        log.info("既に別のインスタンスが動いているので何もしません")
+        log.info("another instance is already running - nothing to do")
         return 0
 
     setup_logging()
@@ -209,13 +218,14 @@ def main():
         deadline = now + dt.timedelta(seconds=args.duration)
     else:
         if not args.force and not in_window(now.time(), args.start, args.end):
-            log.info("現在 %s は消灯時間帯 (%s-%s) の外なので何もしません",
+            log.info("%s is outside the dark window (%s-%s) - nothing to do",
                      now.strftime("%H:%M"), args.start.strftime("%H:%M"),
                      args.end.strftime("%H:%M"))
             return 0
         deadline = next_occurrence(now, args.end)
 
-    log.info("消灯します。復帰予定: %s", deadline.strftime("%Y-%m-%d %H:%M:%S"))
+    log.info("going dark, lights return at %s",
+             deadline.strftime("%Y-%m-%d %H:%M:%S"))
 
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
@@ -230,12 +240,12 @@ def main():
         while not stop.is_set():
             remaining = (deadline - dt.datetime.now()).total_seconds()
             if remaining <= 0:
-                log.info("復帰時刻になりました")
+                log.info("end of the window reached")
                 break
 
             if not session.connected.is_set():
-                # iCUE が落ちている間。SDK の自動再接続を待ち、復帰したら
-                # 制御を取り直せるよう追跡状態を捨てておく。
+                # iCUE is down. Wait for the SDK to reconnect and drop the
+                # tracking set so control is re-requested once it is back.
                 controlled.clear()
                 stop.wait(min(REAPPLY_INTERVAL_SEC, remaining))
                 continue
@@ -246,17 +256,17 @@ def main():
             blackout(session.sdk, controlled)
             stop.wait(min(REAPPLY_INTERVAL_SEC, remaining))
     finally:
-        log.info("制御を解放して iCUE に戻します")
+        log.info("releasing control back to iCUE")
         for did in controlled:
             err = session.sdk.release_control(did)
             if err != CorsairError.CE_Success:
                 log.warning("release_control (%s): %s", did, err)
-        # 解放要求が iCUE 側に届くまで少し待つ
+        # Give iCUE a moment to act on the release
         threading.Event().wait(1.0)
-        log.info("完了")
+        log.info("done")
         logging.shutdown()
-        # sdk.disconnect() は iCUESDK の DLL 内でクラッシュする (0xC000001D) ため
-        # 呼ばない。プロセス終了でセッションは閉じられ、iCUE が制御を取り戻す。
+        # sdk.disconnect() crashes inside the iCUESDK DLL (0xC000001D), so it
+        # is never called. Exiting closes the session and iCUE takes over.
         os._exit(0)
 
 
